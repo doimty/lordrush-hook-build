@@ -60,11 +60,12 @@ BattleTimeScale  +0x10 value   战斗速度（单字段，改完立即生效）
 
 ## 本仓库代码状态
 
-`LRHook.m` 是未完成的面板 dylib。已解决的问题：
+`LRHook.m` 已按 Entitas 路线重写（2026-12-19，**未上机**）：
 
-- 编译通过，产出 74,184 B dylib
-- `LC_ID_DYLIB` 已修正为 `@executable_path/Frameworks/LRHook.dylib`（少 `Frameworks/` 会导致 weak 加载静默跳过）
+- 构造函数只写探针 `lrhook_loaded.txt` 和日志 `Documents/LRHook.log`；等 `UIApplicationDidBecomeActive` 才建窗口、起 1 秒主线程定时器
+- 取上下文：`LaunchTDBattleScene._instance`（静态字段，不调 getter）→ `m_baseTdGameMainLoop` → `m_gamePools` → 类型名含 `TDGameContext` 的字段；退回 `Entitas.Contexts._sharedInstance`
+- `GetEntities()` 遍历，`camp == 1`（eUC_Self，按枚举顺序推断）算我方，调 `ReplaceHP` / `ReplaceATK` / `ReplaceBattleTimeScale`
+- 面板：我方血量（原版/锁满血/5倍/10倍）、我方攻击（原版/2/5/10倍）、敌人血量（原版/残血）、战斗速度（原版/1.5/2/3倍）
+- 第一次进战斗会把主循环、Contexts 的字段和方法 dump 进日志，阵营分布也会记三次，用来核对推断
 
-未验证的问题：注入后仍未见效，加了加载探针 `lrhook_loaded.txt`（写入 App 沙盒 Documents）用于确认 dylib 是否真正加载。接手者应先确认这一点，再继续。
-
-`dlopen` 路径也修过一次：原写法 `dlopen("/Frameworks/UnityFramework.framework/UnityFramework")` 是绝对路径，从根目录找，必然失败；已改为基于 `dladdr` 取自身路径后再拼。
+旧版无效的原因：构造函数里就建窗口（此时没有 UIWindowScene）；用 `FindObjectsOfType` 找 ECS 组件（永远 0 个，参数类型也不对）；不分敌我。

@@ -1,418 +1,579 @@
-// LRHook — Lordrush (com.s01.global) 1.11.6 运行时数值面板
+// LRHook — Lordrush (com.s01.global) 1.11.6 运行时面板
 // Unity 2022.3 IL2CPP + Entitas ECS
-// 通过 il2cpp 反射 API 操纵场上单位实体
+//
+// 思路（见 docs/逆向报告.md）：
+//   HP / ATK / BattleTimeScale 都是 Entitas 组件（普通 C# 类），FindObjectsOfType 找不到。
+//   正确入口：Contexts → TDGameContext → GetEntities() → 逐个实体看阵营，
+//   调游戏自己的 ReplaceHP / ReplaceATK / ReplaceBattleTimeScale 改值。
+//   全部在主线程（Unity 主循环所在线程）用 1 秒定时器执行，不另起线程碰 ECS。
+//
+// 未上机测试。日志：App 沙盒 Documents/LRHook.log
 
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
-#import <mach-o/dyld.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 
-typedef void *(*fn_ptr)();
-
-// ============ il2cpp 导出符号（UnityFramework 内） ============
-static void *gUMod = NULL;
-#define IL(name) dlopen_sym(name)
-static void *dlopen_sym(const char *name) {
-    static void *h = NULL;
-    if (!h) {
-        // 用 @executable_path 展开，不能写绝对路径 /Frameworks/...
-        Dl_info info;
-        if (dladdr((void *)&dlopen_sym, &info) && info.dli_fname) {
-            char path[1024];
-            NSString *self = [NSString stringWithUTF8String:info.dli_fname];
-            NSString *dir = [self stringByDeletingLastPathComponent];   // .../Frameworks
-            snprintf(path, sizeof(path), "%s/UnityFramework.framework/UnityFramework",
-                     [dir UTF8String]);
-            h = dlopen(path, RTLD_LAZY);
-        }
-        if (!h) h = dlopen("@executable_path/Frameworks/UnityFramework.framework/UnityFramework", RTLD_LAZY);
-        if (!h) h = dlopen("UnityFramework", RTLD_LAZY);
-        // 最后兜底：模块已加载时直接取主程序句柄
-        if (!h) h = dlopen(NULL, RTLD_LAZY);
-    }
-    if (!h) return NULL;
-    return dlsym(h, name);
+// ============ 日志 ============
+static NSString *gLogPath = nil;
+static void lrlog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void lrlog(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[LRHook] %@", s);
+    if (!gLogPath) return;
+    static NSDateFormatter *df = nil;
+    if (!df) { df = [NSDateFormatter new]; df.dateFormat = @"HH:mm:ss.SSS"; }
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:[NSDate date]], s];
+    NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:gLogPath];
+    if (!h) { [line writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil]; return; }
+    [h seekToEndOfFile];
+    [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [h closeFile];
 }
 
 // ============ il2cpp API ============
-typedef void *(*il2cpp_domain_get_t)();
-typedef void *(*il2cpp_domain_get_assemblies_t)(void *, size_t *);
-typedef void *(*il2cpp_assembly_get_image_t)(void *);
-typedef uint32_t (*il2cpp_image_get_class_count_t)(void *);
-typedef void *(*il2cpp_image_get_class_t)(void *, uint32_t);
-typedef const char *(*il2cpp_class_get_name_t)(void *);
-typedef const char *(*il2cpp_class_get_namespace_t)(void *);
-typedef void *(*il2cpp_thread_attach_t)(void *);
-typedef void *(*il2cpp_class_get_method_from_name_t)(void *, const char *, int);
-typedef void *(*il2cpp_runtime_invoke_t)(void *, void *, void **, void **);
-typedef void *(*il2cpp_class_get_field_from_name_t)(void *, const char *);
-typedef void (*il2cpp_field_get_value_t)(void *, void *, void *);
-typedef void (*il2cpp_field_set_value_t)(void *, void *, void *);
-typedef size_t (*il2cpp_field_get_offset_t)(void *);
-typedef void *(*il2cpp_object_new_t)(void *);
-typedef void *(*il2cpp_class_get_type_t)(void *);
-typedef void *(*il2cpp_class_get_parent_t)(void *);
-typedef void *(*il2cpp_class_get_fields_t)(void *, void **);
-typedef const char *(*il2cpp_field_get_name_t)(void *);
-typedef void *(*il2cpp_field_get_type_t)(void *);
-typedef char *(*il2cpp_type_get_name_t)(void *);
+#define IL_API(ret, name, ...) typedef ret (*name##_t)(__VA_ARGS__); static name##_t name;
+IL_API(void *, il2cpp_domain_get, void)
+IL_API(void **, il2cpp_domain_get_assemblies, void *, size_t *)
+IL_API(void *, il2cpp_assembly_get_image, void *)
+IL_API(size_t, il2cpp_image_get_class_count, void *)
+IL_API(void *, il2cpp_image_get_class, void *, size_t)
+IL_API(const char *, il2cpp_class_get_name, void *)
+IL_API(const char *, il2cpp_class_get_namespace, void *)
+IL_API(void *, il2cpp_class_get_parent, void *)
+IL_API(void *, il2cpp_class_get_fields, void *, void **)
+IL_API(void *, il2cpp_class_get_methods, void *, void **)
+IL_API(void *, il2cpp_class_get_field_from_name, void *, const char *)
+IL_API(void *, il2cpp_class_get_method_from_name, void *, const char *, int)
+IL_API(const char *, il2cpp_field_get_name, void *)
+IL_API(size_t, il2cpp_field_get_offset, void *)
+IL_API(void *, il2cpp_field_get_type, void *)
+IL_API(void, il2cpp_field_get_value, void *, void *, void *)
+IL_API(char *, il2cpp_type_get_name, void *)
+IL_API(const char *, il2cpp_method_get_name, void *)
+IL_API(uint32_t, il2cpp_method_get_param_count, void *)
+IL_API(void *, il2cpp_object_get_class, void *)
+IL_API(void *, il2cpp_runtime_invoke, void *, void *, void **, void **)
+IL_API(void *, il2cpp_thread_attach, void *)
+IL_API(void *, il2cpp_object_unbox, void *)
+IL_API(void, il2cpp_field_static_get_value, void *, void *)
 
-static il2cpp_domain_get_t F_domain_get;
-static il2cpp_domain_get_assemblies_t F_domain_get_assemblies;
-static il2cpp_assembly_get_image_t F_assembly_get_image;
-static il2cpp_image_get_class_count_t F_image_get_class_count;
-static il2cpp_image_get_class_t F_image_get_class;
-static il2cpp_class_get_name_t F_class_get_name;
-static il2cpp_class_get_namespace_t F_class_get_namespace;
-static il2cpp_thread_attach_t F_thread_attach;
-static il2cpp_class_get_method_from_name_t F_class_get_method_from_name;
-static il2cpp_runtime_invoke_t F_runtime_invoke;
-static il2cpp_class_get_field_from_name_t F_class_get_field_from_name;
-static il2cpp_field_get_value_t F_field_get_value;
-static il2cpp_field_set_value_t F_field_set_value;
-static il2cpp_field_get_offset_t F_field_get_offset;
-static il2cpp_object_new_t F_object_new;
-static il2cpp_class_get_type_t F_class_get_type;
-static il2cpp_class_get_parent_t F_class_get_parent;
-static il2cpp_class_get_fields_t F_class_get_fields;
-static il2cpp_field_get_name_t F_field_get_name;
-
-static int gReady = 0;
-
-static void loadIl2cpp(void) {
-    if (gReady) return;
-    void *m = dlopen_sym("il2cpp_domain_get");
-    if (!m) return;
-    F_domain_get = (il2cpp_domain_get_t)m;
-    F_domain_get_assemblies = (il2cpp_domain_get_assemblies_t)dlopen_sym("il2cpp_domain_get_assemblies");
-    F_assembly_get_image = (il2cpp_assembly_get_image_t)dlopen_sym("il2cpp_assembly_get_image");
-    F_image_get_class_count = (il2cpp_image_get_class_count_t)dlopen_sym("il2cpp_image_get_class_count");
-    F_image_get_class = (il2cpp_image_get_class_t)dlopen_sym("il2cpp_image_get_class");
-    F_class_get_name = (il2cpp_class_get_name_t)dlopen_sym("il2cpp_class_get_name");
-    F_class_get_namespace = (il2cpp_class_get_namespace_t)dlopen_sym("il2cpp_class_get_namespace");
-    F_thread_attach = (il2cpp_thread_attach_t)dlopen_sym("il2cpp_thread_attach");
-    F_class_get_method_from_name = (il2cpp_class_get_method_from_name_t)dlopen_sym("il2cpp_class_get_method_from_name");
-    F_runtime_invoke = (il2cpp_runtime_invoke_t)dlopen_sym("il2cpp_runtime_invoke");
-    F_class_get_field_from_name = (il2cpp_class_get_field_from_name_t)dlopen_sym("il2cpp_class_get_field_from_name");
-    F_field_get_value = (il2cpp_field_get_value_t)dlopen_sym("il2cpp_field_get_value");
-    F_field_set_value = (il2cpp_field_set_value_t)dlopen_sym("il2cpp_field_set_value");
-    F_field_get_offset = (il2cpp_field_get_offset_t)dlopen_sym("il2cpp_field_get_offset");
-    F_object_new = (il2cpp_object_new_t)dlopen_sym("il2cpp_object_new");
-    F_class_get_type = (il2cpp_class_get_type_t)dlopen_sym("il2cpp_class_get_type");
-    F_class_get_parent = (il2cpp_class_get_parent_t)dlopen_sym("il2cpp_class_get_parent");
-    F_class_get_fields = (il2cpp_class_get_fields_t)dlopen_sym("il2cpp_class_get_fields");
-    F_field_get_name = (il2cpp_field_get_name_t)dlopen_sym("il2cpp_field_get_name");
-    if (F_domain_get_assemblies && F_image_get_class) gReady = 1;
+static void *find_sym(const char *name) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (p) return p;
+    static void *h = NULL;
+    if (!h) {
+        // UnityFramework 由主程序链接，正常此时已在内存，按 image 名找句柄
+        Dl_info info;
+        if (dladdr((void *)&find_sym, &info) && info.dli_fname) {
+            NSString *dir = [@(info.dli_fname) stringByDeletingLastPathComponent];
+            NSString *p2 = [dir stringByAppendingPathComponent:@"UnityFramework.framework/UnityFramework"];
+            h = dlopen(p2.fileSystemRepresentation, RTLD_LAZY | RTLD_NOLOAD);
+        }
+        if (!h) {
+            NSString *p3 = [NSBundle.mainBundle.privateFrameworksPath
+                            stringByAppendingPathComponent:@"UnityFramework.framework/UnityFramework"];
+            h = dlopen(p3.fileSystemRepresentation, RTLD_LAZY | RTLD_NOLOAD);
+        }
+    }
+    return h ? dlsym(h, name) : NULL;
 }
 
-static void *findClass(const char *wantNs, const char *wantName) {
-    if (!gReady) return NULL;
-    void *dom = F_domain_get();
+static BOOL gApiOK = NO;
+static BOOL load_api(void) {
+    if (gApiOK) return YES;
+#define L(n) n = (n##_t)find_sym(#n); if (!n) { lrlog(@"缺符号 %s", #n); return NO; }
+    L(il2cpp_domain_get) L(il2cpp_domain_get_assemblies) L(il2cpp_assembly_get_image)
+    L(il2cpp_image_get_class_count) L(il2cpp_image_get_class) L(il2cpp_class_get_name)
+    L(il2cpp_class_get_namespace) L(il2cpp_class_get_parent) L(il2cpp_class_get_fields)
+    L(il2cpp_class_get_methods) L(il2cpp_class_get_field_from_name) L(il2cpp_class_get_method_from_name)
+    L(il2cpp_field_get_name) L(il2cpp_field_get_offset) L(il2cpp_field_get_type) L(il2cpp_field_get_value)
+    L(il2cpp_type_get_name) L(il2cpp_method_get_name) L(il2cpp_method_get_param_count)
+    L(il2cpp_object_get_class) L(il2cpp_runtime_invoke) L(il2cpp_thread_attach) L(il2cpp_object_unbox)
+    L(il2cpp_field_static_get_value)
+#undef L
+    gApiOK = YES;
+    lrlog(@"il2cpp API 就绪");
+    return YES;
+}
+
+static void *find_class(const char *ns, const char *name) {
+    void *dom = il2cpp_domain_get();
     if (!dom) return NULL;
-    F_thread_attach(dom);
     size_t n = 0;
-    void **asms = (void **)F_domain_get_assemblies(dom, &n);
-    for (size_t i = 0; i < n; i++) {
-        void *img = F_assembly_get_image(asms[i]);
+    void **asms = il2cpp_domain_get_assemblies(dom, &n);
+    for (size_t i = 0; asms && i < n; i++) {
+        void *img = il2cpp_assembly_get_image(asms[i]);
         if (!img) continue;
-        uint32_t cc = F_image_get_class_count(img);
-        for (uint32_t k = 0; k < cc; k++) {
-            void *c = F_image_get_class(img, k);
+        size_t cc = il2cpp_image_get_class_count(img);
+        for (size_t k = 0; k < cc; k++) {
+            void *c = il2cpp_image_get_class(img, k);
             if (!c) continue;
-            const char *nm = F_class_get_name(c);
-            if (!nm || strcmp(nm, wantName) != 0) continue;
-            const char *ns = F_class_get_namespace(c);
-            if (wantNs && wantNs[0]) {
-                if (!ns || strcmp(ns, wantNs) != 0) continue;
-            }
+            const char *cn = il2cpp_class_get_name(c);
+            if (!cn || strcmp(cn, name)) continue;
+            const char *cs = il2cpp_class_get_namespace(c);
+            if (strcmp(cs ? cs : "", ns)) continue;
             return c;
         }
     }
     return NULL;
 }
 
-// 通过 il2cpp 字段偏移读/写
-static int32_t fieldI32(void *obj, void *klass, const char *name, int *ok) {
-    if (ok) *ok = 0;
-    if (!gReady || !obj || !klass) return 0;
-    void *f = F_class_get_field_from_name(klass, name);
-    if (!f) return 0;
-    size_t off = F_field_get_offset(f);
-    int32_t v = *(int32_t *)((char *)obj + off);
-    if (ok) *ok = 1;
+static void *invoke(void *method, void *obj, void **args) {
+    if (!method) return NULL;
+    void *exc = NULL;
+    void *r = il2cpp_runtime_invoke(method, obj, args, &exc);
+    if (exc) { lrlog(@"托管异常 %s", il2cpp_method_get_name(method)); return NULL; }
+    return r;
+}
+
+static BOOL unbox_bool(void *boxed) {
+    return boxed ? *(uint8_t *)il2cpp_object_unbox(boxed) != 0 : NO;
+}
+
+static void *field_obj_by_name(void *obj, const char *name) {
+    if (!obj) return NULL;
+    for (void *k = il2cpp_object_get_class(obj); k; k = il2cpp_class_get_parent(k)) {
+        void *f = il2cpp_class_get_field_from_name(k, name);
+        if (f) { void *v = NULL; il2cpp_field_get_value(obj, f, &v); return v; }
+    }
+    return NULL;
+}
+
+static void *field_obj_by_type(void *obj, const char *typeSuffix) {
+    if (!obj) return NULL;
+    void *k = il2cpp_object_get_class(obj);
+    void *it = NULL, *f;
+    while ((f = il2cpp_class_get_fields(k, &it))) {
+        char *tn = il2cpp_type_get_name(il2cpp_field_get_type(f));
+        BOOL hit = tn && strstr(tn, typeSuffix) != NULL;
+        if (hit) { void *v = NULL; il2cpp_field_get_value(obj, f, &v); if (v) return v; }
+    }
+    return NULL;
+}
+
+// 读静态字段（不调单例 getter，避免 getter 在没有实例时自己 new 一个）
+static void *static_obj(void *k, const char *name) {
+    if (!k) return NULL;
+    void *f = il2cpp_class_get_field_from_name(k, name);
+    if (!f) return NULL;
+    void *v = NULL; il2cpp_field_static_get_value(f, &v);
     return v;
 }
 
-static void setFieldI32(void *obj, void *klass, const char *name, int32_t val) {
-    if (!gReady || !obj || !klass) return;
-    void *f = F_class_get_field_from_name(klass, name);
-    if (!f) return;
-    size_t off = F_field_get_offset(f);
-    *(int32_t *)((char *)obj + off) = val;
-}// ============ 战斗实体操作 ============
-static void *gHPClass = NULL, *gATKClass = NULL;
-
-static void initClasses(void) {
-    loadIl2cpp();
-    if (!gReady) return;
-    gHPClass = findClass("CenturyGame.TowerDefense", "HP");
-    gATKClass = findClass("CenturyGame.TowerDefense", "ATK");
+static void dump_class(void *k, const char *tag) {
+    if (!k) { lrlog(@"%s: 类为空", tag); return; }
+    lrlog(@"== %s %s.%s", tag, il2cpp_class_get_namespace(k), il2cpp_class_get_name(k));
+    void *it = NULL, *f;
+    while ((f = il2cpp_class_get_fields(k, &it)))
+        lrlog(@"  F %s : %s +0x%zx", il2cpp_field_get_name(f),
+              il2cpp_type_get_name(il2cpp_field_get_type(f)), il2cpp_field_get_offset(f));
+    it = NULL; void *m; int cnt = 0;
+    while ((m = il2cpp_class_get_methods(k, &it)) && cnt++ < 60)
+        lrlog(@"  M %s(%u)", il2cpp_method_get_name(m), il2cpp_method_get_param_count(m));
 }
 
-// 遍历 UnityEngine.Object.FindObjectsOfType 找所有活着的目标
-// 返回数量，指针写入 out（最多 max 个）
-static int findAllOfClass(void *klass, void **out, int max) {
-    if (!gReady || !klass) return 0;
-    void *coreModule = NULL;
-    // UnityEngine.CoreModule 里的 Object
-    void *objClass = findClass("UnityEngine", "Object");
-    if (!objClass) return 0;
-    void *mtd = F_class_get_method_from_name(objClass, "FindObjectsOfType", 1);
-    if (!mtd) return 0;
-    void *type = F_class_get_type(klass);
-    void *args[1] = { type };
-    void *exc = NULL;
-    void *arr = F_runtime_invoke(mtd, NULL, args, &exc);
-    if (!arr) return 0;
-    // Il2CppArray: +0x18 = length(实际是 max_length 在 +0x18), 元素从 +0x20
-    void *data = (char *)arr + 0x20;
-    int len = *(int *)((char *)arr + 0x18);
-    int n = len < max ? len : max;
-    for (int i = 0; i < n; i++) {
-        out[i] = *(void **)((char *)data + i * 8);
+// ============ 设置 ============
+// 我方血量: 0 原版 / 1 锁满血 / 2 5倍 / 3 10倍
+// 我方攻击: 0 原版 / 1 2倍 / 2 5倍 / 3 10倍
+// 敌人血量: 0 原版 / 1 残血(1)
+// 战斗速度: 0 原版 / 1 1.5倍 / 2 2倍 / 3 3倍
+static BOOL gOn = YES;
+static NSInteger gHPMode, gAtkMode, gEnemyMode, gSpeedMode;
+static const int kAtkMul[] = {1, 2, 5, 10};
+static const int kHPMul[] = {1, 1, 5, 10};
+static const float kSpeed[] = {1.0f, 1.5f, 2.0f, 3.0f};
+
+static void load_prefs(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    gOn = [d objectForKey:@"lrhook.on"] ? [d boolForKey:@"lrhook.on"] : YES;
+    gHPMode = [d integerForKey:@"lrhook.hp"];
+    gAtkMode = [d integerForKey:@"lrhook.atk"];
+    gEnemyMode = [d integerForKey:@"lrhook.enemy"];
+    gSpeedMode = [d integerForKey:@"lrhook.speed"];
+}
+static void save_prefs(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setBool:gOn forKey:@"lrhook.on"];
+    [d setInteger:gHPMode forKey:@"lrhook.hp"];
+    [d setInteger:gAtkMode forKey:@"lrhook.atk"];
+    [d setInteger:gEnemyMode forKey:@"lrhook.enemy"];
+    [d setInteger:gSpeedMode forKey:@"lrhook.speed"];
+}
+
+// ============ ECS ============
+static void *gContextsCls, *gLoopHolderCls, *gEntityCls;
+static void *mHasCamp, *mCamp, *mHasHP, *mHP, *mReplaceHP, *mHasATK, *mATK, *mReplaceATK,
+            *mHasTS, *mTS, *mReplaceTS, *mIsDie;
+static size_t gCampValueOff = 0x10;
+static int gSelfCamp = 1;          // UnitCampEnum: eUC_None=0, eUC_Self=1, eUC_Enemy=2（按声明顺序推断）
+static BOOL gReady = NO, gDumped = NO;
+static float gOrigSpeed = -1;
+static NSInteger gLastHP = 0, gLastAtk = 0;
+static NSString *gStatus = @"等待游戏初始化";
+
+static void *M(void *k, const char *n, int argc) {
+    void *m = il2cpp_class_get_method_from_name(k, n, argc);
+    if (!m) lrlog(@"缺方法 %s/%d", n, argc);
+    return m;
+}
+
+static BOOL resolve(void) {
+    if (gReady) return YES;
+    if (!load_api()) return NO;
+    void *dom = il2cpp_domain_get();
+    if (!dom) return NO;
+    il2cpp_thread_attach(dom);
+    gEntityCls = find_class("Entitas", "TDGameEntity");
+    if (!gEntityCls) return NO;   // Assembly-CSharp 还没装好
+    gContextsCls = find_class("Entitas", "Contexts");
+    gLoopHolderCls = find_class("CenturyGame.TowerDefense", "LaunchTDBattleScene");
+    void *campCls = find_class("CenturyGame.TowerDefense", "Camp");
+    if (campCls) {
+        void *f = il2cpp_class_get_field_from_name(campCls, "value");
+        if (f) gCampValueOff = il2cpp_field_get_offset(f);
     }
-    return n;
+    void *E = gEntityCls;
+    mHasCamp = M(E, "get_hasCamp", 0);  mCamp = M(E, "get_camp", 0);
+    mHasHP = M(E, "get_hasHP", 0);      mHP = M(E, "get_hP", 0);       mReplaceHP = M(E, "ReplaceHP", 4);
+    mHasATK = M(E, "get_hasATK", 0);    mATK = M(E, "get_aTK", 0);     mReplaceATK = M(E, "ReplaceATK", 2);
+    mHasTS = M(E, "get_hasBattleTimeScale", 0); mTS = M(E, "get_battleTimeScale", 0);
+    mReplaceTS = M(E, "ReplaceBattleTimeScale", 1);
+    mIsDie = M(E, "get_isDie", 0);
+    if (!mHasCamp || !mCamp || !mHasHP || !mHP || !mReplaceHP) return NO;
+    gReady = YES;
+    lrlog(@"ECS 方法就绪 camp.value@+0x%zx", gCampValueOff);
+    return YES;
 }
 
-// 修改场上所有单位的 HP 最大值（让血条极长）
-static int boostHP(int32_t hpVal) {
-    if (!gHPClass) return 0;
-    void *units[512];
-    int n = findAllOfClass(gHPClass, units, 512);
-    int ok = 0;
-    for (int i = 0; i < n; i++) {
-        if (!units[i]) continue;
-        setFieldI32(units[i], gHPClass, "maxHp", hpVal);
-        setFieldI32(units[i], gHPClass, "oriMaxHp", hpVal);
-        setFieldI32(units[i], gHPClass, "value", hpVal);
-        ok++;
+// 拿当前战斗的 TDGameContext：先走战斗场景 → 主循环 → m_gamePools，再退回 Contexts.sharedInstance
+static void *current_td_context(void) {
+    void *contexts = NULL;
+    void *launch = static_obj(gLoopHolderCls, "_instance");
+    void *loop = field_obj_by_name(launch, "m_baseTdGameMainLoop");
+    contexts = field_obj_by_name(loop, "m_gamePools");
+    if (!contexts) contexts = static_obj(gContextsCls, "_sharedInstance");
+    if (!gDumped && loop) {
+        gDumped = YES;
+        dump_class(il2cpp_object_get_class(loop), "主循环");
+        if (contexts) dump_class(il2cpp_object_get_class(contexts), "Contexts");
+        if (gContextsCls) dump_class(gContextsCls, "Entitas.Contexts");
     }
-    return ok;
+    if (!contexts) return NULL;
+    // 字段类型名以 TDGameContext 结尾的那个就是
+    return field_obj_by_type(contexts, "TDGameContext");
 }
 
-// 修改场上所有单位的攻击力
-static int boostATK(int32_t atkVal) {
-    if (!gATKClass) return 0;
-    void *units[512];
-    int n = findAllOfClass(gATKClass, units, 512);
-    int ok = 0;
-    for (int i = 0; i < n; i++) {
-        if (!units[i]) continue;
-        setFieldI32(units[i], gATKClass, "value", atkVal);
-        setFieldI32(units[i], gATKClass, "oriValue", atkVal);
-        ok++;
-    }
-    return ok;
+static int32_t *hp_fields(void *e) {   // value, last, maxHp, oriMaxHp
+    void *c = invoke(mHP, e, NULL);
+    return c ? (int32_t *)((char *)c + 0x10) : NULL;
 }
 
-// 战斗速度
-static void setBattleSpeed(float spd) {
-    void *klass = findClass("CenturyGame.TowerDefense", "BattleTimeScale");
-    if (!klass) return;
-    void *units[64];
-    int n = findAllOfClass(klass, units, 64);
-    for (int i = 0; i < n; i++) {
-        if (!units[i]) continue;
-        void *f = F_class_get_field_from_name(klass, "value");
-        if (f) {
-            size_t off = F_field_get_offset(f);
-            *(float *)((char *)units[i] + off) = spd;
+static void set_hp(void *e, int32_t v, int32_t last, int32_t mx, int32_t ori) {
+    void *a[4] = {&v, &last, &mx, &ori};
+    invoke(mReplaceHP, e, a);
+}
+
+static void tick(void) {
+    if (!resolve()) { gStatus = @"等待游戏初始化"; return; }
+    void *ctx = current_td_context();
+    if (!ctx) { gStatus = @"未进战斗"; return; }
+    void *mGet = il2cpp_class_get_method_from_name(il2cpp_object_get_class(ctx), "GetEntities", 0);
+    void *arr = invoke(mGet, ctx, NULL);
+    if (!arr) { gStatus = @"取实体失败"; return; }
+    size_t n = *(size_t *)((char *)arr + 0x18);
+    void **ents = (void **)((char *)arr + 0x20);
+    int nSelf = 0, enemy = 0;
+    int campSeen[4] = {0};
+    // 只在从“改过”切回“原版/关闭”的那一轮还原一次，平时不碰（避免把游戏自己的增益抹掉）
+    NSInteger effHP = gOn ? gHPMode : 0, effAtk = gOn ? gAtkMode : 0;
+    BOOL restoreHP = effHP == 0 && gLastHP != 0;
+    BOOL restoreAtk = effAtk == 0 && gLastAtk != 0;
+    for (size_t i = 0; i < n && i < 4096; i++) {
+        void *e = ents[i];
+        if (!e) continue;
+        // 战斗速度组件挂在战场实体上
+        if (mHasTS && unbox_bool(invoke(mHasTS, e, NULL))) {
+            void *ts = invoke(mTS, e, NULL);
+            float cur = ts ? *(float *)((char *)ts + 0x10) : 1.0f;
+            float want = cur;
+            if (gOn && gSpeedMode > 0) {
+                if (gOrigSpeed < 0) gOrigSpeed = cur;
+                want = kSpeed[gSpeedMode];
+            } else if (gOrigSpeed > 0) {
+                want = gOrigSpeed; gOrigSpeed = -1;
+            }
+            if (ts && fabsf(cur - want) > 0.001f) { void *a[1] = {&want}; invoke(mReplaceTS, e, a); }
+        }
+        if (!unbox_bool(invoke(mHasCamp, e, NULL)) || !unbox_bool(invoke(mHasHP, e, NULL))) continue;
+        if (mIsDie && unbox_bool(invoke(mIsDie, e, NULL))) continue;
+        void *camp = invoke(mCamp, e, NULL);
+        if (!camp) continue;
+        int c = *(int32_t *)((char *)camp + gCampValueOff);
+        if (c >= 0 && c < 4) campSeen[c]++;
+        int32_t *h = hp_fields(e);
+        if (!h || h[0] <= 0) continue;
+        if (c == gSelfCamp) {
+            nSelf++;
+            int32_t ori = h[3] > 0 ? h[3] : h[2];
+            if (restoreHP) {
+                if (h[2] != ori) set_hp(e, MIN(h[0], ori), h[1], ori, h[3]);
+            } else if (effHP == 1) {
+                if (h[0] < h[2]) set_hp(e, h[2], h[1], h[2], h[3]);
+            } else if (effHP >= 2) {
+                int64_t want = (int64_t)ori * kHPMul[gHPMode];
+                if (want > INT32_MAX) want = INT32_MAX;
+                if (h[2] != want) {
+                    int64_t v = h[2] > 0 ? (int64_t)h[0] * want / h[2] : want;
+                    set_hp(e, (int32_t)v, h[1], (int32_t)want, h[3]);
+                }
+            }
+            if (mHasATK && unbox_bool(invoke(mHasATK, e, NULL))) {
+                void *atk = invoke(mATK, e, NULL);
+                int32_t *a = atk ? (int32_t *)((char *)atk + 0x10) : NULL;   // value, oriValue
+                if (a && a[1] > 0) {
+                    int64_t want = effAtk == 0 ? a[1] : (int64_t)a[1] * kAtkMul[effAtk];
+                    if (want > INT32_MAX) want = INT32_MAX;
+                    BOOL touch = restoreAtk || effAtk > 0;
+                    if (touch && a[0] != want) {
+                        int32_t v = (int32_t)want, o = a[1];
+                        void *args[2] = {&v, &o};
+                        invoke(mReplaceATK, e, args);
+                    }
+                }
+            }
+        } else if (c != 0) {
+            enemy++;
+            if (gOn && gEnemyMode == 1 && h[0] > 1) set_hp(e, 1, h[1], h[2], h[3]);
         }
     }
-}// ============ UI ============
-@interface LRWindow : UIWindow
-@property (nonatomic, strong) UIView *view;
-@end
-@implementation LRWindow
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    // 只让控件区域接收触摸，其余穿透给游戏
-    for (UIView *v in self.subviews) {
-        if (v.isUserInteractionEnabled && CGRectContainsPoint(v.frame, point)) return YES;
+    gLastHP = effHP;
+    gLastAtk = effAtk;
+    gStatus = [NSString stringWithFormat:@"战斗中 · 我方 %d · 敌方 %d", nSelf, enemy];
+    static int logged = 0;
+    if (logged < 3 && n > 0) {
+        logged++;
+        lrlog(@"实体 %zu，阵营分布 0:%d 1:%d 2:%d 3:%d", n, campSeen[0], campSeen[1], campSeen[2], campSeen[3]);
     }
-    return NO;
+}
+
+// ============ UI ============
+static UIColor *brand(void) { return [UIColor colorWithRed:0.95 green:0.68 blue:0.24 alpha:1]; }
+
+@interface LRPassWindow : UIWindow
+@end
+@implementation LRPassWindow
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+    UIView *v = [super hitTest:p withEvent:e];
+    return (v == self || v == self.rootViewController.view) ? nil : v;
 }
 @end
 
-static LRWindow *gWin = nil;
-static UILabel *gStat = nil;
-static CGFloat gBallY = 0;
-
-static void updateStat(void) {
-    if (!gStat) return;
-    int ok1 = 0, ok2 = 0;
-    void *units[256];
-    int nh = gHPClass ? findAllOfClass(gHPClass, units, 256) : 0;
-    int na = gATKClass ? findAllOfClass(gATKClass, units, 256) : 0;
-    gStat.text = [NSString stringWithFormat:@"单位 %d  攻 %d", nh, na];
-}
-
-static void applyAll(void) {
-    initClasses();
-    int nh = boostHP(100000000);
-    int na = boostATK(100000);
-    setBattleSpeed(2.0f);
-    NSLog(@"[LRHook] HP单位=%d ATK单位=%d", nh, na);
-    updateStat();
-}
-
-@interface LRPane : UIView
+@interface LRPanel : UIViewController
+@property (nonatomic, strong) UIVisualEffectView *card;
+@property (nonatomic, strong) UIButton *ball;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UISwitch *master;
+@property (nonatomic, strong) NSArray<UISegmentedControl *> *segs;
 @end
-@implementation LRPane
-- (instancetype)initWithFrame:(CGRect)f {
-    self = [super initWithFrame:f];
-    if (!self) return nil;
-    self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
-    self.layer.cornerRadius = 14;
-    self.layer.borderWidth = 1;
-    self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.15].CGColor;
+
+@implementation LRPanel
+- (UILabel *)label:(NSString *)t size:(CGFloat)s weight:(UIFontWeight)w color:(UIColor *)c {
+    UILabel *l = [UILabel new];
+    l.text = t; l.font = [UIFont systemFontOfSize:s weight:w]; l.textColor = c;
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    return l;
+}
+
+- (UISegmentedControl *)seg:(NSArray *)items value:(NSInteger)v tag:(NSInteger)tag {
+    UISegmentedControl *s = [[UISegmentedControl alloc] initWithItems:items];
+    s.selectedSegmentIndex = v; s.tag = tag;
+    s.selectedSegmentTintColor = brand();
+    [s setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor,
+                                NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]}
+                     forState:UIControlStateNormal];
+    [s setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor,
+                                NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}
+                     forState:UIControlStateSelected];
+    [s addTarget:self action:@selector(segChanged:) forControlEvents:UIControlEventValueChanged];
+    s.translatesAutoresizingMaskIntoConstraints = NO;
+    return s;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.clearColor;
     self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    CGRect sb = UIScreen.mainScreen.bounds;
 
-    CGFloat y = 14, w = f.size.width - 28;
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(14, y, w, 24)];
-    t.text = @"Lordrush 面板";
-    t.textColor = [UIColor whiteColor];
-    t.font = [UIFont boldSystemFontOfSize:16];
-    [self addSubview:t];
-    y += 30;
+    // 悬浮球
+    UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
+    ball.frame = CGRectMake(12, sb.size.height * 0.45, 52, 52);
+    UIVisualEffectView *bg = [[UIVisualEffectView alloc] initWithEffect:
+                              [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    bg.frame = ball.bounds; bg.userInteractionEnabled = NO;
+    bg.layer.cornerRadius = 26; bg.clipsToBounds = YES;
+    bg.contentView.backgroundColor = [brand() colorWithAlphaComponent:0.35];
+    [ball addSubview:bg];
+    UILabel *bl = [[UILabel alloc] initWithFrame:ball.bounds];
+    bl.text = @"LR"; bl.textAlignment = NSTextAlignmentCenter;
+    bl.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold]; bl.textColor = UIColor.whiteColor;
+    [ball addSubview:bl];
+    ball.layer.cornerRadius = 26;
+    ball.layer.borderWidth = 0.75; ball.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+    ball.layer.shadowColor = UIColor.blackColor.CGColor; ball.layer.shadowOpacity = 0.3;
+    ball.layer.shadowRadius = 8; ball.layer.shadowOffset = CGSizeMake(0, 3);
+    [ball addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    [ball addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    [self.view addSubview:ball];
+    self.ball = ball;
 
-    gStat = [[UILabel alloc] initWithFrame:CGRectMake(14, y, w, 18)];
-    gStat.text = @"单位 0  攻 0";
-    gStat.textColor = [UIColor colorWithWhite:0.7 alpha:1];
-    gStat.font = [UIFont systemFontOfSize:11];
-    [self addSubview:gStat];
-    y += 26;
+    // 面板
+    CGFloat w = MIN(340, sb.size.width - 32);
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:
+                                [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    card.frame = CGRectMake((sb.size.width - w) / 2, 80, w, 380);
+    card.layer.cornerRadius = 24; card.clipsToBounds = YES;
+    card.layer.borderWidth = 0.75; card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.18].CGColor;
+    card.contentView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+    card.hidden = YES;
+    [card addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    [self.view addSubview:card];
+    self.card = card;
+    UIView *cv = card.contentView;
 
-    NSArray *titles = @[@"无敌+秒杀", @"刷新单位"];
-    for (NSString *ti in titles) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(14, y, w, 40);
-        [b setTitle:ti forState:UIControlStateNormal];
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
-        b.layer.cornerRadius = 9;
-        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-        if ([ti isEqualToString:@"无敌+秒杀"]) [b addTarget:self action:@selector(onApply) forControlEvents:UIControlEventTouchUpInside];
-        else [b addTarget:self action:@selector(onRefresh) forControlEvents:UIControlEventTouchUpInside];
-        [self addSubview:b];
-        y += 46;
+    UILabel *title = [self label:@"Lordrush" size:20 weight:UIFontWeightBold color:UIColor.whiteColor];
+    self.status = [self label:gStatus size:13 weight:UIFontWeightRegular color:[UIColor colorWithWhite:1 alpha:0.7]];
+    self.master = [UISwitch new];
+    self.master.on = gOn; self.master.onTintColor = brand();
+    self.master.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.master addTarget:self action:@selector(masterChanged) forControlEvents:UIControlEventValueChanged];
+    [cv addSubview:title]; [cv addSubview:self.status]; [cv addSubview:self.master];
+
+    NSArray *rows = @[@[@"我方血量", @[@"原版", @"锁满血", @"5倍", @"10倍"], @(gHPMode)],
+                      @[@"我方攻击", @[@"原版", @"2倍", @"5倍", @"10倍"], @(gAtkMode)],
+                      @[@"敌人血量", @[@"原版", @"残血"], @(gEnemyMode)],
+                      @[@"战斗速度", @[@"原版", @"1.5倍", @"2倍", @"3倍"], @(gSpeedMode)]];
+    NSMutableArray *segs = [NSMutableArray array];
+    UIView *prev = self.status;
+    for (NSUInteger i = 0; i < rows.count; i++) {
+        UILabel *l = [self label:rows[i][0] size:15 weight:UIFontWeightSemibold color:UIColor.whiteColor];
+        UISegmentedControl *s = [self seg:rows[i][1] value:[rows[i][2] integerValue] tag:i];
+        [cv addSubview:l]; [cv addSubview:s]; [segs addObject:s];
+        [NSLayoutConstraint activateConstraints:@[
+            [l.topAnchor constraintEqualToAnchor:prev.bottomAnchor constant:i == 0 ? 18 : 14],
+            [l.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:20],
+            [s.topAnchor constraintEqualToAnchor:l.bottomAnchor constant:8],
+            [s.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:16],
+            [s.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-16],
+            [s.heightAnchor constraintEqualToConstant:34]]];
+        prev = s;
     }
-
-    // 拖拽
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
-    [self addGestureRecognizer:pan];
-    return self;
+    self.segs = segs;
+    [NSLayoutConstraint activateConstraints:@[
+        [title.topAnchor constraintEqualToAnchor:cv.topAnchor constant:18],
+        [title.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:20],
+        [self.master.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [self.master.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-18],
+        [self.status.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:4],
+        [self.status.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+        [self.status.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-18]]];
+    [self refreshEnabled];
 }
-- (void)onApply { applyAll(); }
-- (void)onRefresh { updateStat(); }
-- (void)onPan:(UIPanGestureRecognizer *)g {
-    CGPoint p = [g translationInView:self.superview];
-    self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
-    [g setTranslation:CGPointZero inView:self.superview];
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *last = self.segs.lastObject;
+    if (!last) return;
+    CGRect f = self.card.frame;
+    CGFloat h = CGRectGetMaxY(last.frame) + 20;
+    if (fabs(f.size.height - h) > 0.5) { f.size.height = h; self.card.frame = f; }
+}
+
+- (void)refreshEnabled {
+    for (UISegmentedControl *s in self.segs) { s.enabled = gOn; s.alpha = gOn ? 1 : 0.45; }
+}
+- (void)refreshStatus { self.status.text = gStatus; }
+- (void)toggle {
+    UISelectionFeedbackGenerator *g = [UISelectionFeedbackGenerator new]; [g selectionChanged];
+    BOOL show = self.card.hidden;
+    if (show) { self.card.hidden = NO; self.card.alpha = 0; self.card.transform = CGAffineTransformMakeScale(0.94, 0.94); }
+    [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.card.alpha = show ? 1 : 0;
+        self.card.transform = show ? CGAffineTransformIdentity : CGAffineTransformMakeScale(0.94, 0.94);
+    } completion:^(BOOL done) { if (!show) self.card.hidden = YES; }];
+}
+- (void)drag:(UIPanGestureRecognizer *)p {
+    UIView *v = p.view;
+    CGPoint t = [p translationInView:self.view];
+    CGRect b = self.view.bounds;
+    CGPoint c = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    c.x = MAX(v.bounds.size.width / 2, MIN(b.size.width - v.bounds.size.width / 2, c.x));
+    c.y = MAX(v.bounds.size.height / 2, MIN(b.size.height - v.bounds.size.height / 2, c.y));
+    v.center = c;
+    [p setTranslation:CGPointZero inView:self.view];
+}
+- (void)masterChanged { gOn = self.master.on; save_prefs(); [self refreshEnabled]; }
+- (void)segChanged:(UISegmentedControl *)s {
+    UISelectionFeedbackGenerator *g = [UISelectionFeedbackGenerator new]; [g selectionChanged];
+    NSInteger v = s.selectedSegmentIndex;
+    switch (s.tag) {
+        case 0: gHPMode = v; break;
+        case 1: gAtkMode = v; break;
+        case 2: gEnemyMode = v; break;
+        case 3: gSpeedMode = v; break;
+    }
+    save_prefs();
 }
 @end
 
-// 悬浮球
-@interface LRBall : UIView
-@end
-@implementation LRBall
-- (instancetype)initWithFrame:(CGRect)f {
-    self = [super initWithFrame:f];
-    self.backgroundColor = [UIColor colorWithRed:0.2 green:0.6 blue:1 alpha:0.9];
-    self.layer.cornerRadius = f.size.width / 2;
-    self.layer.borderWidth = 1.5;
-    self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.5].CGColor;
-    self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    UILabel *l = [[UILabel alloc] initWithFrame:self.bounds];
-    l.text = @"LR";
-    l.textAlignment = NSTextAlignmentCenter;
-    l.textColor = [UIColor whiteColor];
-    l.font = [UIFont boldSystemFontOfSize:14];
-    l.userInteractionEnabled = NO;
-    [self addSubview:l];
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
-    [self addGestureRecognizer:pan];
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onTap)];
-    [self addGestureRecognizer:tap];
-    return self;
-}
-- (void)onPan:(UIPanGestureRecognizer *)g {
-    CGPoint p = [g translationInView:self.superview];
-    self.center = CGPointMake(self.center.x + p.x, self.center.y + p.y);
-    [g setTranslation:CGPointZero inView:self.superview];
-    gBallY = self.center.y;
-}
-- (void)onTap {
-    if (!gWin) return;
-    UIView *pane = gWin.view.subviews.count ? gWin.view.subviews[0] : nil;
-    if (!pane) return;
-    BOOL hidden = pane.alpha < 0.5;
-    [UIView animateWithDuration:0.2 animations:^{ pane.alpha = hidden ? 1 : 0; }];
-}
-@end
+static UIWindow *gWin = nil;
+static LRPanel *gVC = nil;
 
-static void buildUI(void) {
+static void install_ui(void) {
     if (gWin) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindowScene *scene = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
+    UIWindowScene *scene = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
+    if (!scene) { lrlog(@"还没有 UIWindowScene，稍后再试"); return; }
+    gWin = [[LRPassWindow alloc] initWithWindowScene:scene];
+    gWin.frame = scene.coordinateSpace.bounds;
+    gWin.windowLevel = UIWindowLevelAlert + 10;
+    gWin.backgroundColor = UIColor.clearColor;
+    gVC = [LRPanel new];
+    gWin.rootViewController = gVC;
+    gWin.hidden = NO;
+    lrlog(@"面板已显示");
+}
+
+static void start_timer(void) {
+    static NSTimer *t = nil;
+    if (t) return;
+    t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        @autoreleasepool {
+            if (!gWin) install_ui();
+            tick();
+            [gVC refreshStatus];
         }
-        CGRect sb = [UIScreen mainScreen].bounds;
-        gWin = [[LRWindow alloc] initWithWindowScene:scene];
-        gWin.frame = sb;
-        gWin.windowLevel = UIWindowLevelAlert + 100;
-        gWin.backgroundColor = [UIColor clearColor];
-        gWin.rootViewController = [[UIViewController alloc] init];
-
-        CGFloat pw = 220, ph = 210;
-        LRPane *pane = [[LRPane alloc] initWithFrame:CGRectMake(sb.size.width - pw - 12, 60, pw, ph)];
-        [gWin.rootViewController.view addSubview:pane];
-
-        LRBall *ball = [[LRBall alloc] initWithFrame:CGRectMake(12, sb.size.height - 120, 44, 44)];
-        [gWin.rootViewController.view addSubview:ball];
-
-        gWin.hidden = NO;
-        NSLog(@"[LRHook] UI ready");
-    });
-}// ============ 入口 ============
-static void tryInit(void) {
-    if (gReady) return;
-    initClasses();
-    if (gReady) {
-        NSLog(@"[LRHook] il2cpp ready");
-        buildUI();
-    }
+    }];
 }
 
 __attribute__((constructor))
 static void LRHookInit(void) {
-    // 探针：确认 dylib 是否被真正加载（写进 App 沙盒）
-    {
-        NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *f = [doc stringByAppendingPathComponent:@"lrhook_loaded.txt"];
-        [[NSString stringWithFormat:@"loaded at %@\nuid=%d\n", [NSDate date], getuid()]
-            writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
-    NSLog(@"[LRHook] loaded");
-    // Unity 加载需要时间，轮询等待
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        for (int i = 0; i < 600; i++) {   // 最多 120 秒
-            @autoreleasepool {
-                tryInit();
-                if (gReady) break;
-            }
-            usleep(200 * 1000);
-        }
-        if (!gReady) NSLog(@"[LRHook] il2cpp not ready after 120s");
-    });
+    NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    gLogPath = [doc stringByAppendingPathComponent:@"LRHook.log"];
+    [[NSFileManager defaultManager] removeItemAtPath:gLogPath error:nil];
+    [[NSString stringWithFormat:@"loaded at %@\n", [NSDate date]]
+        writeToFile:[doc stringByAppendingPathComponent:@"lrhook_loaded.txt"]
+         atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    lrlog(@"dylib 已加载");
+    load_prefs();
+    // 窗口和定时器等 App 激活后再装：构造函数里还没有 UIApplication / scene
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil queue:NSOperationQueue.mainQueue
+                                                  usingBlock:^(NSNotification *n) {
+        install_ui();
+        start_timer();
+    }];
 }
