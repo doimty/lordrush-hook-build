@@ -30,15 +30,25 @@ jobs:
             -framework CoreFoundation \
             -lobjc -install_name @executable_path/Frameworks/LRHook.dylib \
             -o LRHook.dylib LRHook.m
-          ls -la LRHook.dylib
+          mkdir -p probe
+          clang -arch arm64 -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" -dynamiclib -O2 -DLR_PROBE_ONLY \
+            -framework UIKit -framework Foundation -framework CoreGraphics \
+            -framework CoreFoundation \
+            -lobjc -install_name @executable_path/Frameworks/LRHook.dylib \
+            -o probe/LRHook.dylib LRHook.m
+          ls -la LRHook.dylib probe/LRHook.dylib
           shasum -a 256 LRHook.dylib
 
       - name: Sign
         run: |
           ldid -S LRHook.dylib || true
+          ldid -S probe/LRHook.dylib || true
           file LRHook.dylib
 
       - uses: actions/upload-artifact@v4
         with:
           name: LRHook
-          path: LRHook.dylib
+          path: |
+            LRHook.dylib
+            probe/LRHook.dylib

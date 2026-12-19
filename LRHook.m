@@ -568,6 +568,14 @@ static void LRHookInit(void) {
         writeToFile:[doc stringByAppendingPathComponent:@"lrhook_loaded.txt"]
          atomically:YES encoding:NSUTF8StringEncoding error:nil];
     lrlog(@"dylib 已加载");
+#ifdef LR_PROBE_ONLY
+    lrlog(@"探针版：不建窗口、不碰 il2cpp");
+    return;
+#endif
+    if ([[NSFileManager defaultManager] fileExistsAtPath:[doc stringByAppendingPathComponent:@"lrhook_off"]]) {
+        lrlog(@"Documents/lrhook_off 存在，本次不启动");
+        return;
+    }
     load_prefs();
     // 窗口和定时器等 App 激活后再装：构造函数里还没有 UIApplication / scene
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
