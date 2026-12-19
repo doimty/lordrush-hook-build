@@ -1,0 +1,192 @@
+=== Entitas.TDGameContext @0x13d7b6920
+  M get_battleFieldEntity()
+  M get_battleField()
+  M get_hasBattleField()
+  M SetBattleField(newType)
+  M ReplaceBattleField(newType)
+  M RemoveBattleField()
+  M get_gameEndEntity()
+  M get_gameEnd()
+  M get_hasGameEnd()
+  M SetGameEnd(newValue)
+  M ReplaceGameEnd(newValue)
+  M RemoveGameEnd()
+  M get_gameStartEntity()
+  M get_isGameStart()
+  M set_isGameStart(value)
+  M get_recordWaveQueueInfoEntity()
+  M get_recordWaveQueueInfo()
+  M get_hasRecordWaveQueueInfo()
+  M SetRecordWaveQueueInfo(newDictWaveQueue)
+  M ReplaceRecordWaveQueueInfo(newDictWaveQueue)
+  M RemoveRecordWaveQueueInfo()
+  M get_tickEntity()
+  M get_tick()
+  M get_hasTick()
+  M SetTick(newCur)
+  M ReplaceTick(newCur)
+  M RemoveTick()
+  M .ctor()
+=== CenturyGame.TowerDefense.BaseTDGameMainLoop @0x13d787310
+  M SetContext(contexts)
+  M StartEcsSystem()
+  M DeactivateECS()
+  M StartFight()
+  M ExitTDGame()
+  M Awake()
+  M Start()
+  M Update()
+  M LateUpdate()
+  M OnDestroy()
+  M ReStartFight()
+  M GetBattleResult()
+  M LaunchFromSingleScene()
+  M IsLaunchFromSingleScene()
+  M .ctor()
+=== CenturyGame.TowerDefense.GameMainLoop @0x13d787060
+  F LOGIC_TICK_SECOND_FRAME +0x0
+  F MAX_LOGIC_TICK_PER_UPDATE +0x0
+  F RESET_LOGIC_TICK_FRAME +0x0
+  F m_gamePools +0x20
+  F m_logicSystems +0x28
+  F m_viewSystems +0x30
+  F m_checkPools +0x38
+  F m_checkSystems +0x40
+  F m_exitTDCleanData +0x48
+  F m_lastDeltaTime +0x4c
+  F m_launchFromSingleScene +0x50
+  F BattleResult +0x54
+  F m_courtineWaitGameEnd +0x58
+  M Awake()
+  M Start()
+  M StartEcsSystem()
+  M SetContext(c)
+  M Clear()
+  M Update()
+  M OnDestroy()
+  M ResetFight()
+  M DeactivateECS()
+  M StartFight()
+  M ReStartFight()
+  M LaunchFromSingleScene()
+  M IsLaunchFromSingleScene()
+  M ExitTDGame()
+  M DoClean()
+  M OnFightEnd(group,entity,index,component)
+  M StopWaitGameEndCoroutine()
+  M DelayShowGameEnd(time)
+  M GetBattleResult()
+  M get_m_fightLogPath()
+  M PlayVideo()
+  M PlayLocalVideo(path)
+  M ShowVideo(logPath,isLocal)
+  M WriteVideo(logPath)
+  M CheckVideo()
+  M CreateViewSystems(s,contexts)
+  M .ctor()
+  M <>iFixBaseProxy_Awake()
+  M <>iFixBaseProxy_Start()
+  M <>iFixBaseProxy_StartEcsSystem()
+  M <>iFixBaseProxy_SetContext(P0)
+  M <>iFixBaseProxy_Update()
+  M <>iFixBaseProxy_OnDestroy()
+  M <>iFixBaseProxy_DeactivateECS()
+  M <>iFixBaseProxy_StartFight()
+  M <>iFixBaseProxy_ReStartFight()
+  M <>iFixBaseProxy_LaunchFromSingleScene()
+  M <>iFixBaseProxy_IsLaunchFromSingleScene()
+  M <>iFixBaseProxy_ExitTDGame()
+  M <>iFixBaseProxy_GetBattleResult()
+=== CenturyGame.TowerDefense.LaunchTDBattleScene @0x13d69f0f0
+  F _instance +0x0
+  F m_baseTdGameMainLoop +0x20
+  F m_waitDataCoroutine +0x28
+  F m_waitSceneLoadCoroutine +0x30
+  F m_curOpenScene +0x38
+  F ProgressLoadScene +0x0
+  F ProgressLoadCache +0x0
+  F <Progress>k__BackingField +0x40
+  M get_Instance()
+  M get_TDGameMainLoop()
+  M Awake()
+  M Start()
+  M SetGameMainLoop(loopObj)
+  M WaitData()
+  M StopWaitCoroutine()
+  M WaitSceneLoadComplete()
+  M get_Progress()
+  M set_Progress(value)
+  M LoadBattleScene()
+  M OnDestroy()
+  M .ctor()
+  M <LoadBattleScene>b__21_0(result,o)
+=== CenturyGame.TowerDefense.UnitBaseNewData @0x140b6a3e0
+  F ID +0x10
+  F Name +0x18
+  F Type +0x20
+  F SoldierType +0x24
+  F AttackType +0x28
+  F Model +0x2c
+  F BelongPreference +0x30
+  F Preference +0x38
+  F IgnorePreference +0x40
+  F Physique +0x48
+  F AIType +0x4c
+  F AtkEffectID +0x50
+  F HitEffectID +0x54
+  F NoHitEffectID +0x58
+  F DestroyEffectID +0x5c
+  F RelationBuilding +0x60
+  F OriBuildID +0x64
+  F FightBackTime +0x68
+  F AttackSound +0x70
+  F DieSound +0x78
+  F BodyScale +0x80
+  F AtkDamageResult +0x84
+  F BornSound +0x88
+  M .ctor()
+=== CenturyGame.TowerDefense.UnitLevelNewData @0x140b6a560
+  F ID +0x10
+  F Level +0x14
+  F HP +0x18
+  F Atk +0x1c
+  F Def +0x20
+  F AtkInterval +0x24
+  F AtkDistance +0x28
+  F Speed +0x2c
+  F WarningRange +0x30
+  F AttackID +0x38
+  F ProjectileID +0x40
+  F Skills +0x48
+  F TakeSoldier +0x50
+  F DieDrop +0x58
+  F AttractCount +0x60
+  M .ctor()
+=== CenturyGame.TowerDefense.SceneCoin @0x140b6bd60
+  F posCoin +0x10
+  F unitName +0x20
+  F coinID +0x28
+  F coinLV +0x2c
+  F modelID +0x30
+  F posRelationBuilding +0x34
+  F Camp +0x40
+  F dirY +0x44
+  F UseEulerAngle +0x50
+  F posRelationGather2 +0x54
+  F posRelationGather3 +0x60
+  F posRelationGather4 +0x6c
+  F posRelationGather +0x78
+  F posRelationBorn +0x84
+  M Serialize(s)
+  M .ctor()
+=== CenturyGame.TowerDefense.CoinObject @0x140c74a70
+  F coinID +0x10
+  F coinLV +0x14
+  F lastCoinLV +0x18
+  F modleResID +0x1c
+  F config +0x20
+  F isMaxLv +0x28
+  M .ctor()
+=== CenturyGame.TowerDefense.SceneCoinInfo @0x140c74bf0
+  F sceneCoinCfg +0x10
+  M .ctor()
