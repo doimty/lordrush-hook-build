@@ -26,7 +26,7 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           clang -arch arm64 -miphoneos-version-min=15.0 \
             -isysroot "$SDK" -dynamiclib -O2 \
-            -framework UIKit -framework Foundation \
+            -framework UIKit -framework Foundation -framework CoreGraphics \
             -framework CoreFoundation \
             -lobjc -install_name @executable_path/LRHook.dylib \
             -o LRHook.dylib LRHook.m
