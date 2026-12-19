@@ -28,7 +28,7 @@ jobs:
             -isysroot "$SDK" -dynamiclib -O2 \
             -framework UIKit -framework Foundation -framework CoreGraphics \
             -framework CoreFoundation \
-            -lobjc -install_name @executable_path/LRHook.dylib \
+            -lobjc -install_name @executable_path/Frameworks/LRHook.dylib \
             -o LRHook.dylib LRHook.m
           ls -la LRHook.dylib
           shasum -a 256 LRHook.dylib
