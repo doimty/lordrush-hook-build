@@ -14,8 +14,22 @@ static void *gUMod = NULL;
 #define IL(name) dlopen_sym(name)
 static void *dlopen_sym(const char *name) {
     static void *h = NULL;
-    if (!h) h = dlopen("/Frameworks/UnityFramework.framework/UnityFramework", RTLD_LAZY);
-    if (!h) { h = dlopen("UnityFramework", RTLD_LAZY); }
+    if (!h) {
+        // 用 @executable_path 展开，不能写绝对路径 /Frameworks/...
+        Dl_info info;
+        if (dladdr((void *)&dlopen_sym, &info) && info.dli_fname) {
+            char path[1024];
+            NSString *self = [NSString stringWithUTF8String:info.dli_fname];
+            NSString *dir = [self stringByDeletingLastPathComponent];   // .../Frameworks
+            snprintf(path, sizeof(path), "%s/UnityFramework.framework/UnityFramework",
+                     [dir UTF8String]);
+            h = dlopen(path, RTLD_LAZY);
+        }
+        if (!h) h = dlopen("@executable_path/Frameworks/UnityFramework.framework/UnityFramework", RTLD_LAZY);
+        if (!h) h = dlopen("UnityFramework", RTLD_LAZY);
+        // 最后兜底：模块已加载时直接取主程序句柄
+        if (!h) h = dlopen(NULL, RTLD_LAZY);
+    }
     if (!h) return NULL;
     return dlsym(h, name);
 }
@@ -382,6 +396,13 @@ static void tryInit(void) {
 
 __attribute__((constructor))
 static void LRHookInit(void) {
+    // 探针：确认 dylib 是否被真正加载（写进 App 沙盒）
+    {
+        NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSString *f = [doc stringByAppendingPathComponent:@"lrhook_loaded.txt"];
+        [[NSString stringWithFormat:@"loaded at %@\nuid=%d\n", [NSDate date], getuid()]
+            writeToFile:f atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
     NSLog(@"[LRHook] loaded");
     // Unity 加载需要时间，轮询等待
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
