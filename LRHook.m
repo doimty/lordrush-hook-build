@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
+#import <dlfcn.h>
 
 typedef void *(*fn_ptr)();
 
@@ -216,6 +217,7 @@ static void setBattleSpeed(float spd) {
     }
 }// ============ UI ============
 @interface LRWindow : UIWindow
+@property (nonatomic, strong) UIView *view;
 @end
 @implementation LRWindow
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
